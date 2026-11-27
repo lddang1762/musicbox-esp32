@@ -48,6 +48,7 @@ void playSongIndex(int index, bool recordHistory = true) {
   }
 
   songIndex        = index;
+  songStartSeq++;
   selectCursor     = index;
   filename         = songList[index];
   hasSong          = true;
@@ -137,17 +138,10 @@ void updatePlayback() {
     advancePrev();
     changed = true;
   } else if (end) {
-    // Song finished: continue with the queue. With an empty queue keep the
-    // old behaviour (the progress bar wraps and the song repeats).
-    bool haveNext;
-    {
-      QueueLock lock;
-      haveNext = lock.held && !songQueue.empty();
-    }
-    if (haveNext) {
-      advanceNext();
-      changed = true;
-    }
+    // Song finished: queue front if any, otherwise the next song on the SD
+    // card (library order, wrapping). advanceNext() does both.
+    advanceNext();
+    changed = true;
   }
 
   if (changed) broadcastStatus();

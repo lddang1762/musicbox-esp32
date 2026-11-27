@@ -148,7 +148,7 @@ const char* BLE_NAME_PREFIX = "MUSICBOX_";
 // identical speed and torque — flip the sign in SERVO_SPEED to swap it.
 
 #define SERVO_STOP   290
-#define SERVO_OFFSET 20
+#define SERVO_OFFSET -50
 
 #define SERVO_SPEED  (SERVO_STOP - SERVO_OFFSET)   // below stop = reverse
 
@@ -157,6 +157,69 @@ const char* BLE_NAME_PREFIX = "MUSICBOX_";
 
 #define SERVO_PULSE_MIN 205
 #define SERVO_PULSE_MAX 410
+
+
+// ============================================================
+// NOTE SERVOS (30 positional servos on two PCA9685 boards)
+// ============================================================
+
+// Driving servo: 0x40 channel 0 (SERVO_CHANNEL above).
+// Servos are wired in reverse note order: highest note (paper 30) -> 0x40 ch1,
+// lowest note (paper 1) -> 0x42 ch15. Physical slot s = 31 - paper;
+// slots 1-15 -> 0x40 ch1-15, slots 16-30 -> 0x42 ch1-15.
+// Channel 0 of 0x42 is unused.
+
+#define PCA9685_ADDRESS_2  0x42   // A1 pads bridged (A0 would be 0x41)
+#define NOTE_SERVO_COUNT   30
+#define NOTE_SERVOS_PER_BOARD 15
+
+// Note per paper position (index 0 = paper 1), for use when playing songs.
+const uint8_t NOTE_MIDI[NOTE_SERVO_COUNT] = {
+  53, 55, 60, 62, 64, 65, 67, 69, 70, 71,
+  72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+  82, 83, 84, 85, 86, 87, 88, 89, 91, 93
+};
+
+// Bench-test pulse mapping: 0..180 degrees = SERVO_ANGLE_MIN_US..MAX_US.
+// "Zero" is placed at mid-travel (ZERO_DEG) so there is room to swing 30
+// degrees either way. Set NOTE_SERVO_ZERO_DEG to 0 for the end-stop instead
+// (then counter-clockwise moves would clamp at 0).
+#define NOTE_SERVO_MIN_US     500
+#define NOTE_SERVO_MAX_US     2500
+#define NOTE_SERVO_ZERO_DEG   90
+#define NOTE_SERVO_TEST_DEG   30
+#define NOTE_SERVO_TEST_MS    1000
+
+// Playback
+#define NOTE_MAX_BPM          75      // faster songs are slowed to this
+#define NOTE_SERVO_PLAY_DEG   70      // swing from zero while a note sounds
+#define NOTE_PRESS_MS         100     // time at the rotated position before returning home
+// Drive motor runs this long before any note servo moves, to reset the plucks.
+// During the gap between songs it starts this far before the gap ends.
+#define DRIVE_LEAD_MS         1000
+#define SONG_GAP_MS           5000    // pause between songs (servos at zero)
+#define NOTE_END_TAIL_MS      250    // quiet time after the last note
+#define MAX_NOTE_EVENTS       6000    // on+off events kept in RAM (8 bytes each)
+
+// Per-servo play swing override in degrees from zero, indexed by PHYSICAL
+// slot (index 0 = 0x40 ch1). 0 = use NOTE_SERVO_PLAY_DEG.
+// Overridden: slots 1, 22, 26, 27, 28, 29 -> 80 degrees.
+const uint8_t NOTE_SERVO_PLAY_DEG_OVERRIDE[NOTE_SERVO_COUNT] = {
+  80, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+   0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+   0,80, 0, 0, 0,80,80,80,80, 0
+};
+
+// Flip to 1 if "clockwise" moves the wrong way on your horns.
+#define NOTE_SERVO_CW_POSITIVE 1
+
+// Per-servo direction fix (1 = reverse), indexed by PHYSICAL slot (index 0 = 0x40 ch1).
+// Servos 1-20 are mounted the opposite way to 21-30.
+const uint8_t NOTE_SERVO_INVERT[NOTE_SERVO_COUNT] = {
+  1,1,1,1,1,1,1,1,1,1,
+  0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0
+};
 
 
 // ============================================================

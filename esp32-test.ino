@@ -118,6 +118,7 @@
 #include "state.h"
 #include "oled.h"
 #include "servo.h"
+#include "midi_player.h"
 #include "wifi_manager.h"
 #include "sd_card.h"
 #include "web_server.h"
@@ -310,6 +311,7 @@ void loop() {
   updateFilenameScroll(now);
   updateProgress(now);
   updateServo(now);
+  updateNotePlayer(now);
 
   if (oledEnabled && now - lastDisplayTime >= DISPLAY_INTERVAL_MS) {
     lastDisplayTime = now;

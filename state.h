@@ -42,6 +42,21 @@ bool   isPlaying = false;
 bool   hasSong   = false;
 int    songIndex = -1;
 
+// Bumped by playSongIndex() on every song start (even a repeat of the same
+// song) so the note player knows to reload and rewind.
+volatile uint32_t songStartSeq = 0;
+
+// True while the note player owns progress / song-end for the current song.
+bool noteSongLoaded = false;
+
+// True during the pause between songs; the drive servo stays stopped.
+bool noteGap = false;
+
+// True while the drive servo must stay stopped even though a song is "playing"
+// (the start of the between-song gap; it starts again DRIVE_LEAD_MS before the
+// next song so the pluck reset can finish).
+bool noteDriveOff = false;
+
 
 // ============================================================
 // FILENAME SCROLLING

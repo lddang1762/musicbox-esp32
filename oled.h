@@ -470,6 +470,7 @@ void updateFilenameScroll(unsigned long now) {
 void updateProgress(unsigned long now) {
   if (!oledEnabled) return;
   if (!isPlaying)   return;
+  if (noteSongLoaded) return;   // midi_player.h drives progress from the real song
   if (now - lastProgressTime < PROGRESS_INTERVAL_MS) return;
 
   lastProgressTime = now;
