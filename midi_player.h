@@ -55,7 +55,7 @@ static void pressNote(int paper, uint32_t now) {
   if (!noteDown[paper]) {
     int swing = NOTE_SERVO_PLAY_DEG_OVERRIDE[noteSlot(paper) - 1];
     if (swing == 0) swing = NOTE_SERVO_PLAY_DEG;
-    setNoteServoAngle(paper, NOTE_SERVO_ZERO_DEG + noteServoTestDir(paper) * swing);
+    setNoteServoAngle(paper, noteZeroDeg(paper) + noteServoTestDir(paper) * swing);
     noteDown[paper] = true;
   }
   notePressedAt[paper] = now;
@@ -65,7 +65,7 @@ static void pressNote(int paper, uint32_t now) {
 
 static void releaseNote(int paper) {
   if (!noteDown[paper]) return;
-  setNoteServoAngle(paper, NOTE_SERVO_ZERO_DEG);
+  setNoteServoAngle(paper, noteZeroDeg(paper));
   noteDown[paper]      = false;
   noteReleaseAt[paper] = 0;
 }

@@ -18,6 +18,10 @@ const char* BLE_NAME_PREFIX = "MUSICBOX_";
 // the route is unauthenticated.
 #define ENABLE_WIFI_CLEAR_ROUTE 1
 
+// Dev only: enables GET/POST /api/servo-zero, which reads and rewrites the
+// saved per-servo zero positions. Unauthenticated; set to 0 for a shipping build.
+#define ENABLE_SERVO_ZERO_ROUTE 1
+
 
 // ============================================================
 // OLED — 2.42" SSD1309, I2C on SDA 21 / SCL 22
@@ -196,6 +200,8 @@ const uint8_t NOTE_MIDI[NOTE_SERVO_COUNT] = {
 #define NOTE_PRESS_MS         100     // time at the rotated position before returning home
 // Drive motor runs this long before any note servo moves, to reset the plucks.
 // During the gap between songs it starts this far before the gap ends.
+// Delay between servos when parking them at boot (limits inrush current).
+#define BOOT_SERVO_STAGGER_MS 40
 #define DRIVE_LEAD_MS         1000
 #define SONG_GAP_MS           5000    // pause between songs (servos at zero)
 #define NOTE_END_TAIL_MS      250    // quiet time after the last note

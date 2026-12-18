@@ -239,6 +239,7 @@ void updateWifiClear() {
   if (millis() - requestedAt < 500) return;
 
   Serial.println("[WiFi] Clearing saved credentials and restarting");
+  drawBootLines("WiFi cleared", "Restarting for", "WiFi setup...");
   setWifiProvisioned(false);
   WiFi.disconnect(true, true);   // second argument erases the saved AP
   delay(100);

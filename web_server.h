@@ -634,6 +634,68 @@ void handleServo(AsyncWebServerRequest* request) {
 
 
 // ============================================================
+// SERVO ZERO POSITIONS (dev only)
+// ============================================================
+
+#if ENABLE_SERVO_ZERO_ROUTE
+// GET /api/servo-zero -> {"zeros":[30 degrees by physical slot],"default":90}
+void handleServoZeroGet(AsyncWebServerRequest* request) {
+  String json;
+  json.reserve(192);
+  json += "{\"zeros\":[";
+  for (int i = 0; i < NOTE_SERVO_COUNT; i++) {
+    if (i) json += ",";
+    json += String(noteServoZero[i]);
+  }
+  json += "],\"default\":";
+  json += String(NOTE_SERVO_ZERO_DEG);
+  json += "}";
+
+  AsyncWebServerResponse* response = request->beginResponse(200, "application/json", json);
+  response->addHeader("Cache-Control", "no-store");
+  request->send(response);
+}
+
+
+// POST /api/servo-zero?values=90,91,... — exactly 30 integers, 0..180,
+// indexed by physical slot. Applied and saved to flash by the main loop.
+void handleServoZeroPost(AsyncWebServerRequest* request) {
+  if (!request->hasParam("values")) { sendError(request, 400, "values required"); return; }
+
+  const String& raw = request->getParam("values")->value();
+  uint8_t zeros[NOTE_SERVO_COUNT];
+  int     count = 0;
+  int     value = 0;
+  bool    inNum = false;
+
+  for (size_t i = 0; i <= raw.length(); i++) {
+    char c = (i < raw.length()) ? raw[i] : ',';
+
+    if (isDigit(c)) {
+      value = value * 10 + (c - '0');
+      inNum = true;
+      if (value > 180) { sendError(request, 400, "value out of range"); return; }
+    } else if (c == ',') {
+      if (!inNum)                   { sendError(request, 400, "bad values");  return; }
+      if (count >= NOTE_SERVO_COUNT) { sendError(request, 400, "too many values"); return; }
+      zeros[count++] = (uint8_t)value;
+      value = 0;
+      inNum = false;
+    } else {
+      sendError(request, 400, "bad values");
+      return;
+    }
+  }
+
+  if (count != NOTE_SERVO_COUNT) { sendError(request, 400, "need 30 values"); return; }
+
+  requestServoZeros(zeros);
+  sendOk(request);
+}
+#endif
+
+
+// ============================================================
 // SERVER SETUP
 // ============================================================
 
@@ -659,6 +721,10 @@ void setupWebServer() {
   server.on("/api/songs",     HTTP_GET,  handleSongs);
   server.on("/api/test",      HTTP_GET,  handleTest);
   server.on("/api/servo",     HTTP_GET,  handleServo);
+#if ENABLE_SERVO_ZERO_ROUTE
+  server.on("/api/servo-zero", HTTP_GET,  handleServoZeroGet);
+  server.on("/api/servo-zero", HTTP_POST, handleServoZeroPost);
+#endif
 
   server.onNotFound(handleStaticFile);
 

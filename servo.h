@@ -2,6 +2,7 @@
 
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
+#include <Preferences.h>
 
 #include "config.h"
 #include "state.h"
@@ -36,6 +37,59 @@ static inline int noteSlot(int paper) {
   return NOTE_SERVO_COUNT + 1 - paper;
 }
 
+// ============================================================
+// PER-SERVO ZERO POSITIONS (persisted in NVS)
+// ============================================================
+
+// Zero angle in degrees, indexed by PHYSICAL slot (index 0 = 0x40 ch1), the
+// same indexing as NOTE_SERVO_INVERT. Defaults to NOTE_SERVO_ZERO_DEG until
+// saved from the dev page; the saved values survive power cycles.
+static uint8_t noteServoZero[NOTE_SERVO_COUNT];
+
+// Staged by the HTTP handler (core 0); applied + saved by updateServoZeros()
+// in the main loop so flash and I2C writes stay on core 1.
+static uint8_t       pendingServoZero[NOTE_SERVO_COUNT];
+static volatile bool servoZeroDirty = false;
+
+static const char* SERVO_ZERO_NS  = "musicbox";
+static const char* SERVO_ZERO_KEY = "servoZero";
+
+// Zero angle for paper position 1..30.
+static inline int noteZeroDeg(int paper) {
+  return noteServoZero[NOTE_SERVO_COUNT - paper];   // slot - 1 == 30 - paper
+}
+
+static void loadServoZeros() {
+  for (int i = 0; i < NOTE_SERVO_COUNT; i++) noteServoZero[i] = NOTE_SERVO_ZERO_DEG;
+
+  Preferences prefs;
+  prefs.begin(SERVO_ZERO_NS, true);
+  uint8_t saved[NOTE_SERVO_COUNT];
+  bool ok = prefs.getBytesLength(SERVO_ZERO_KEY) == NOTE_SERVO_COUNT &&
+            prefs.getBytes(SERVO_ZERO_KEY, saved, NOTE_SERVO_COUNT) == NOTE_SERVO_COUNT;
+  prefs.end();
+
+  if (!ok) return;
+  for (int i = 0; i < NOTE_SERVO_COUNT; i++) {
+    if (saved[i] <= 180) noteServoZero[i] = saved[i];
+  }
+  Serial.println("[SERVO] Loaded saved zero positions");
+}
+
+static void saveServoZeros() {
+  Preferences prefs;
+  prefs.begin(SERVO_ZERO_NS, false);
+  prefs.putBytes(SERVO_ZERO_KEY, noteServoZero, NOTE_SERVO_COUNT);
+  prefs.end();
+}
+
+// Called from the async TCP task. Values must already be validated (0..180).
+void requestServoZeros(const uint8_t* zeros) {
+  memcpy(pendingServoZero, zeros, NOTE_SERVO_COUNT);
+  servoZeroDirty = true;
+}
+
+
 // Paper 1..30 -> board/channel.
 static void setNoteServoAngle(int paper, int deg) {
   if (paper < 1 || paper > NOTE_SERVO_COUNT) return;
@@ -54,7 +108,7 @@ static void setNoteServoAngle(int paper, int deg) {
 }
 
 static void zeroAllNoteServos() {
-  for (int p = 1; p <= NOTE_SERVO_COUNT; p++) setNoteServoAngle(p, NOTE_SERVO_ZERO_DEG);
+  for (int p = 1; p <= NOTE_SERVO_COUNT; p++) setNoteServoAngle(p, noteZeroDeg(p));
 }
 
 // +1 = clockwise, -1 = counter-clockwise, per the bench-test plan.
@@ -100,6 +154,7 @@ void requestServoSpeed(int speed) {
 void setupServo() {
   Serial.println();
   Serial.println("[SERVO] Initializing...");
+  loadServoZeros();
 
   // The Adafruit driver's begin() returns nothing, so probe the address
   // first — a missing PCA9685 would otherwise fail silently and every
@@ -122,7 +177,6 @@ void setupServo() {
   servoReady   = true;
 
   Serial.println("[SERVO] Initialized (stopped)");
-  zeroAllNoteServos();   // board 1 note servos (board 2 is zeroed below)
 
   // Second board for note servos. Optional: the driving servo still works
   // if it is missing.
@@ -133,10 +187,16 @@ void setupServo() {
     pwm2.setPWMFreq(SERVO_FREQ);
     delay(10);
     servo2Ready = true;
-    Serial.println("[SERVO] Second PCA9685 (0x41) ready");
-    zeroAllNoteServos();   // park everything at zero on boot too
+    Serial.println("[SERVO] Second PCA9685 (0x42) ready");
   } else {
-    Serial.println("[SERVO] Second PCA9685 (0x41) not found");
+    Serial.println("[SERVO] Second PCA9685 (0x42) not found");
+  }
+
+  // Park every note servo at zero one at a time. Moving all 30 at once is a
+  // large current surge that browns out a shared 5V rail at boot.
+  for (int p = 1; p <= NOTE_SERVO_COUNT; p++) {
+    setNoteServoAngle(p, noteZeroDeg(p));
+    delay(BOOT_SERVO_STAGGER_MS);
   }
 }
 
@@ -151,6 +211,29 @@ void setupServo() {
 
 void updateServo(unsigned long now) {
   if (!servoReady) return;
+
+  // New zero positions from the dev page: save, then move only the servos
+  // that changed (one at a time, like boot) unless a song is in progress —
+  // those pick up the new zero the next time they park.
+  if (servoZeroDirty) {
+    servoZeroDirty = false;
+
+    uint8_t next[NOTE_SERVO_COUNT];
+    memcpy(next, pendingServoZero, NOTE_SERVO_COUNT);
+
+    bool idle = !servoRunning;
+    for (int slot = 1; slot <= NOTE_SERVO_COUNT; slot++) {
+      if (next[slot - 1] == noteServoZero[slot - 1]) continue;
+      noteServoZero[slot - 1] = next[slot - 1];
+      if (idle) {
+        setNoteServoAngle(NOTE_SERVO_COUNT + 1 - slot, next[slot - 1]);
+        delay(BOOT_SERVO_STAGGER_MS);
+      }
+    }
+
+    saveServoZeros();
+    Serial.println("[SERVO] Zero positions saved");
+  }
 
   // Apply a speed change requested over HTTP. Re-pulse only while spinning;
   // otherwise the new value takes effect the next time a song starts.
