@@ -162,6 +162,43 @@ const char* BLE_NAME_PREFIX = "MUSICBOX_";
 #define SERVO_PULSE_MIN 205
 #define SERVO_PULSE_MAX 410
 
+// ---- Per-song drive speed and tempo ----
+// Every half turn (180 deg) of the drive re-primes the next tine, which also
+// mutes whatever that tine last played. When a song loads, the player finds
+// its two closest hits on the same note (in real time, through the song's
+// own tempo map) and:
+//   - picks the SLOWEST drive speed that finishes a half turn at least
+//     DRIVE_HEADROOM_MS before that repeat, so notes ring as long as possible;
+//   - if even DRIVE_OFFSET_FASTEST can't make it, plays the whole song
+//     slower, just enough that the fastest speed has its headroom.
+// Songs never play faster than written. Songs that never repeat a note play
+// at their own tempo with the drive at its slowest.
+//
+// Applied when a song loads; it replaces SERVO_OFFSET and any
+// /api/servo?speed=N override for that song. Set to 0 to always drive at
+// SERVO_OFFSET (songs are still slowed if that speed can't keep up).
+#define DRIVE_AUTO_SPEED      1
+
+// Offset range, in the same units and sign as SERVO_OFFSET. Past about 55 to 60
+// counts (~270-290 us from stop) an SG90 360 is at full speed, so going
+// further gains nothing. Under about 30 its torque and speed become inconsistent
+// under load.
+#define DRIVE_OFFSET_SLOWEST  -30
+#define DRIVE_OFFSET_FASTEST  -60
+
+// Speed model: degrees per second the drive turns AT SERVO_OFFSET, with the
+// mechanism attached. MEASURE THIS: time 10 full turns at the default speed,
+// then set this to 3600 / seconds. Speed is treated as linear in
+// (|offset| - DRIVE_DEADBAND), which is close enough for an SG90 360 in this range.
+#define DRIVE_DEG_PER_SEC     400.0f
+#define DRIVE_DEADBAND        8       // offset counts where the servo barely turns
+
+#define DRIVE_PRIME_DEG       180.0f  // rotation that re-primes a tine
+#define DRIVE_HEADROOM_MS     50      // half turn must finish this long before the repeat
+// Same-note hits closer than this are one strike doubled across tracks (the
+// player just restarts that tine's timer), not a real repeat.
+#define DRIVE_MIN_REPEAT_MS   30
+
 
 // ============================================================
 // NOTE SERVOS (30 positional servos on two PCA9685 boards)
@@ -195,7 +232,6 @@ const uint8_t NOTE_MIDI[NOTE_SERVO_COUNT] = {
 #define NOTE_SERVO_TEST_MS    1000
 
 // Playback
-#define NOTE_MAX_BPM          75      // faster songs are slowed to this
 #define NOTE_SERVO_PLAY_DEG   70      // swing from zero while a note sounds
 #define NOTE_PRESS_MS         100     // time at the rotated position before returning home
 // Drive motor runs this long before any note servo moves, to reset the plucks.

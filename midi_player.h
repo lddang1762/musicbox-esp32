@@ -18,8 +18,9 @@
 // while the song is playing. Only notes that exist in NOTE_MIDI get a servo;
 // everything else (and the drum channel) is skipped.
 //
-// Tempo: every tempo change is clamped so the song never runs faster than
-// NOTE_MAX_BPM. Slower passages are left alone.
+// Tempo: songs play at their written tempo unless the drive can't re-prime a
+// tine in time for the closest same-note repeat; then the whole song is
+// slowed just enough (planDrive() in servo.h, settings in config.h).
 
 struct NoteEvent {
   uint32_t t;       // ticks while parsing, then milliseconds
@@ -110,11 +111,6 @@ static int paperForMidi(uint8_t note) {
     if (NOTE_MIDI[i] == note) return i + 1;
   }
   return 0;
-}
-
-static uint32_t cappedTempoUs(uint32_t us) {
-  const uint32_t minUs = 60000000UL / NOTE_MAX_BPM;
-  return us < minUs ? minUs : us;
 }
 
 static bool parseTrack(File& f, uint32_t end,
@@ -250,25 +246,58 @@ static bool loadMidiSong(const String& name) {
                      return a.t != b.t ? a.t < b.t : a.on < b.on;
                    });
 
-  // Ticks -> ms through the (capped) tempo map.
+  // Ticks -> ms through the song's own tempo map.
   size_t   ti       = 0;
   uint64_t baseUs   = 0;
   uint32_t baseTick = 0;
-  uint32_t curUs    = cappedTempoUs(500000);   // MIDI default 120 bpm
+  uint32_t curUs    = 500000;   // MIDI default 120 bpm
 
   for (auto& ev : noteEvents) {
     while (ti < tempos.size() && tempos[ti].tick <= ev.t) {
       baseUs  += (uint64_t)(tempos[ti].tick - baseTick) * curUs / div;
       baseTick = tempos[ti].tick;
-      curUs    = cappedTempoUs(tempos[ti].us);
+      curUs    = tempos[ti].us;
       ti++;
     }
     ev.t = (uint32_t)((baseUs + (uint64_t)(ev.t - baseTick) * curUs / div) / 1000);
   }
 
+  // Closest repeat of the same tine, at the written tempo.
+  static uint32_t lastOn[NOTE_SERVO_COUNT + 1];
+  static bool     seenOn[NOTE_SERVO_COUNT + 1];
+  memset(seenOn, 0, sizeof(seenOn));
+  uint32_t minGap   = 0;   // 0 = no repeats
+  uint32_t minGapAt = 0;
+
+  for (const auto& ev : noteEvents) {
+    if (!ev.on) continue;
+    if (seenOn[ev.paper]) {
+      uint32_t gap = ev.t - lastOn[ev.paper];
+      if (gap >= DRIVE_MIN_REPEAT_MS && (minGap == 0 || gap < minGap)) {
+        minGap   = gap;
+        minGapAt = lastOn[ev.paper];
+      }
+    }
+    seenOn[ev.paper] = true;
+    lastOn[ev.paper] = ev.t;
+  }
+
+  // Drive speed for this song, and how much to slow it if even the fastest
+  // speed can't re-prime a tine in time (see config.h).
+  DrivePlan plan = planDrive(minGap);
+  if (plan.slowNum != plan.slowDen) {
+    for (auto& ev : noteEvents) {
+      ev.t = (uint32_t)((uint64_t)ev.t * plan.slowNum / plan.slowDen);
+    }
+  }
+#if DRIVE_AUTO_SPEED
+  requestServoSpeed(plan.speed);   // updateServo() applies it, live if already spinning
+#endif
+
   noteDuration = noteEvents.back().t + NOTE_END_TAIL_MS;
 
-  uint32_t firstUs = tempos.empty() ? 500000 : tempos[0].us;
+  float    playRate = (float)plan.slowDen / (float)plan.slowNum;   // 1.0 = as written
+  uint32_t firstUs  = tempos.empty() ? 500000 : tempos[0].us;
   Serial.print("[MIDI] ");
   Serial.print(name);
   Serial.print(": ");
@@ -279,10 +308,30 @@ static bool loadMidiSong(const String& name) {
   Serial.print(noteDuration / 1000.0f, 1);
   Serial.print("s, first tempo ");
   Serial.print(60000000.0f / firstUs, 1);
-  Serial.print(" bpm -> ");
-  Serial.print(60000000.0f / cappedTempoUs(firstUs), 1);
   Serial.println(" bpm");
   if (truncated) Serial.println("[MIDI] WARNING: event limit hit, song truncated");
+
+  Serial.print("[MIDI] Closest same-note repeat: ");
+  if (minGap) {
+    Serial.print(minGap);
+    Serial.print(" ms at ");
+    Serial.print(minGapAt / 1000.0f, 2);
+    Serial.print("s");
+  } else {
+    Serial.print("none");
+  }
+  Serial.print(" -> drive offset ");
+  Serial.print(plan.offset);
+  Serial.print(" (pulse ");
+  Serial.print(plan.speed);
+  Serial.println(DRIVE_AUTO_SPEED ? ")" : ", auto speed off)");
+  if (playRate < 1.0f) {
+    Serial.print("[MIDI] Too fast for the drive: playing at ");
+    Serial.print(playRate * 100.0f, 1);
+    Serial.print("% speed (");
+    Serial.print(60000000.0f / firstUs * playRate, 1);
+    Serial.println(" bpm)");
+  }
 
   return true;
 }

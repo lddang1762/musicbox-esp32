@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""speed-midi: make a MIDI song play faster or slower.
+
+  tools/speed-midi +25 song.mid     # 25% faster  -> "song.25pct-faster.mid"
+  tools/speed-midi -25 song.mid     # 25% slower  -> "song.25pct-slower.mid"
+  tools/speed-midi +10 *.mid        # any percentage, several files
+
+"25% faster" means 1.25x the speed (the song takes 80% as long); "25% slower"
+means 0.75x the speed (it takes 133% as long).
+
+Every tempo marking is scaled (a 120 BPM song becomes 150 BPM at +25), and
+the notes stay on the same beats. The file opens correctly in a DAW or
+notation program with bars and beats intact.
+
+The summary also says how the music box will play the result. The box plays
+songs at their written tempo unless the closest repeat of a note is too fast
+for the drive to re-prime the tine; then it slows the whole song just enough
+(see "Per-song drive speed and tempo" in config.h).
+
+Standard library only (Python 3.8+).
+"""
+
+import argparse
+import os
+import sys
+from fractions import Fraction
+from typing import List
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from midilib import (  # noqa: E402
+    BoxConfig, Event, MidiError, SKETCH_DIR, TimeMap, box_plan, describe_box_plan, fmt_secs,
+    last_tick, load_config, read_midi, write_midi,
+)
+
+MIN_PCT, MAX_PCT = Fraction(-90), Fraction(400)
+MAX_TEMPO_US = 0xFFFFFF  # ~3.6 BPM, the slowest a MIDI tempo can be
+
+
+def parse_pct(text: str) -> Fraction:
+    try:
+        pct = Fraction(text.strip().rstrip("%"))
+    except (ValueError, ZeroDivisionError):
+        raise argparse.ArgumentTypeError(f"not a percentage: {text!r} (try +25 or -25)")
+    if pct == 0 or not MIN_PCT <= pct <= MAX_PCT:
+        raise argparse.ArgumentTypeError(f"percentage must be non-zero, from {MIN_PCT} to +{MAX_PCT}")
+    return pct
+
+
+def pct_label(pct: Fraction) -> str:
+    return f"{float(abs(pct)):g}pct-{'faster' if pct > 0 else 'slower'}"
+
+
+def round_half_up(x: Fraction) -> int:
+    return int(x + Fraction(1, 2))
+
+
+def scale_tempo(tracks: List[List[Event]], factor: Fraction) -> List[List[Event]]:
+    """Divide every tempo (microseconds per beat) by factor. If the file relies
+    on the 120 BPM default, add an explicit tempo at tick 0."""
+    has_initial = any(s == 0xFF and p[0] == 0x51 and t == 0 for tr in tracks for (t, s, p) in tr)
+    out = []
+    for events in tracks:
+        new = []
+        for t, s, p in events:
+            if s == 0xFF and p[0] == 0x51 and len(p) == 4:
+                us = round_half_up(Fraction(int.from_bytes(p[1:4], "big")) / factor)
+                p = bytes([0x51]) + max(1, min(us, MAX_TEMPO_US)).to_bytes(3, "big")
+            new.append((t, s, p))
+        out.append(new)
+    if not has_initial:
+        us = round_half_up(Fraction(500000) / factor)
+        out[0].insert(0, (0, 0xFF, bytes([0x51]) + min(us, MAX_TEMPO_US).to_bytes(3, "big")))
+    return out
+
+
+def process(path: str, args, cfg: BoxConfig) -> bool:
+    print(f"== {path} ==")
+    try:
+        fmt, tpq, tracks = read_midi(path)
+    except (OSError, MidiError) as e:
+        print(f"  ERROR: {e}\n")
+        return False
+
+    factor = 1 + args.percent / 100
+    new_tracks = scale_tempo(tracks, factor)
+
+    tm_before, tm_after = TimeMap(tracks, tpq), TimeMap(new_tracks, tpq)
+    end = last_tick(tracks)
+    print(f"  Speed x{float(factor):g}")
+    print(f"  Tempo: {tm_before.bpm():.1f} -> {tm_after.bpm():.1f} BPM"
+          + (f" ({len(tm_before.t_ticks) - 1} tempo changes, all scaled)" if len(tm_before.t_ticks) > 1 else ""))
+    print(f"  Length: {fmt_secs(tm_before.seconds(end))} -> {fmt_secs(tm_after.seconds(end))}")
+
+    before = box_plan(tracks, tpq, cfg)
+    after = box_plan(new_tracks, tpq, cfg)
+    for line in describe_box_plan(after, new_tracks, tpq):
+        print(f"  {line}")
+    if after.rate < 1.0:
+        net = float(factor) * after.rate / before.rate
+        print(f"  Net change on the box vs. the original: x{net:.2f} (instead of x{float(factor):g}).")
+
+    if args.dry_run:
+        print("  Dry run, no file written.\n")
+        return True
+
+    if args.output:
+        out_path = args.output
+    else:
+        root, _ext = os.path.splitext(path)
+        out_path = f"{root}.{pct_label(args.percent)}.mid"
+    if os.path.abspath(out_path) == os.path.abspath(path):
+        print("  ERROR: output would overwrite the input.\n")
+        return False
+    write_midi(out_path, fmt, tpq, new_tracks)
+    print(f"  Wrote {out_path}\n")
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Make MIDI songs play faster or slower by scaling their tempo.")
+    ap.add_argument("percent", type=parse_pct,
+                    help="speed change in percent: +25 = 25%% faster, -25 = 25%% slower")
+    ap.add_argument("files", nargs="+", help="MIDI files (.mid / .midi)")
+    ap.add_argument("-o", "--output", help="output path (single input file only)")
+    ap.add_argument("--dry-run", action="store_true", help="print the summary without writing a file")
+    ap.add_argument("--config", default=os.path.join(SKETCH_DIR, "config.h"),
+                    help="config.h to read the note table and drive settings from (default: the sketch's)")
+    args = ap.parse_args()
+
+    if args.output and len(args.files) > 1:
+        ap.error("--output only works with one input file")
+
+    cfg = load_config(args.config)
+    ok = True
+    for path in args.files:
+        ok = process(path, args, cfg) and ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""transpose-midi: fit MIDI songs onto the music box's 30-note comb.
+
+For each input file this:
+  1. picks the semitone transposition that makes the most notes playable on
+     the comb (NOTE_MIDI in ../config.h),
+  2. reports every note that still can't be played, and whether moving that
+     note one octave up or down would fit,
+  3. reports notes repeated faster than an eighth note (same note, any
+     channel) at the song's tempo,
+  4. writes "<name>.transposed.mid" next to the input, holding the playable
+     notes only (drums on channel 10 are passed through untouched; the box
+     ignores them).
+
+Usage:
+  tools/transpose-midi song.mid [more.mid ...]
+  tools/transpose-midi --shift -5 song.mid     # force a transposition
+  tools/transpose-midi --fold song.mid         # move unplayable notes an octave when that fits
+  tools/transpose-midi --dry-run song.mid      # report only
+
+Standard library only (Python 3.8+).
+"""
+
+import argparse
+import os
+import sys
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from midilib import (  # noqa: E402
+    DRUM_CHANNEL, BoxConfig, Event, MidiError, TimeMap, box_plan, describe_box_plan, load_config,
+    read_midi, write_midi,
+)
+
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+
+def note_name(n: int) -> str:
+    return f"{NOTE_NAMES[n % 12]}{n // 12 - 1}"  # MIDI 60 = C4
+
+
+def describe(n: int) -> str:
+    return f"{note_name(n)} ({n})"
+
+
+# ---------------------------------------------------------------- analysis
+
+@dataclass
+class Note:
+    track: int
+    channel: int
+    pitch: int
+    tick: int
+    end: Optional[int] = None
+
+
+def is_note_event(status: int) -> bool:
+    return status < 0xF0 and (status & 0x0F) != DRUM_CHANNEL and (status & 0xF0) in (0x80, 0x90, 0xA0)
+
+
+def collect_notes(tracks: List[List[Event]]) -> Tuple[List[Note], int]:
+    notes: List[Note] = []
+    drums = 0
+    for ti, events in enumerate(tracks):
+        held: Dict[Tuple[int, int], List[Note]] = defaultdict(list)
+        for tick, status, payload in events:
+            if status >= 0xF0 or (status & 0xF0) not in (0x80, 0x90):
+                continue
+            ch, pitch, vel = status & 0x0F, payload[0], payload[1]
+            is_on = (status & 0xF0) == 0x90 and vel > 0
+            if ch == DRUM_CHANNEL:
+                drums += is_on
+                continue
+            if is_on:
+                note = Note(ti, ch, pitch, tick)
+                notes.append(note)
+                held[(ch, pitch)].append(note)
+            elif held[(ch, pitch)]:
+                held[(ch, pitch)].pop(0).end = tick
+    return notes, drums
+
+
+def fit_count(counts: Counter, table: set, shift: int) -> int:
+    return sum(c for p, c in counts.items() if (p + shift) in table)
+
+
+def choose_shift(counts: Counter, table: set) -> Tuple[int, List[Tuple[int, int]]]:
+    # Most playable notes; ties go to the smaller move, then upward.
+    ranked = sorted(range(-48, 49), key=lambda s: (-fit_count(counts, table, s), abs(s), -s))
+    return ranked[0], [(s, fit_count(counts, table, s)) for s in ranked[1:4]]
+
+
+def fmt_shift(s: int) -> str:
+    return f"{s:+d} semitone{'s' if abs(s) != 1 else ''}" if s else "none (0)"
+
+
+def duration(tm: TimeMap, n: Note) -> str:
+    if n.end is None:
+        return "no note-off"
+    return f"{tm.seconds(n.end) - tm.seconds(n.tick):.2f}s long"
+
+
+def process(path: str, args, cfg: BoxConfig) -> bool:
+    table = set(cfg.notes)
+    print(f"== {path} ==")
+    try:
+        fmt, tpq, tracks = read_midi(path)
+    except (OSError, MidiError) as e:
+        print(f"  ERROR: {e}\n")
+        return False
+
+    tm = TimeMap(tracks, tpq)
+    notes, drums = collect_notes(tracks)
+    print(f"  {len(notes)} notes, {tpq} ticks/quarter, tempo {tm.bpm():.1f} BPM")
+    if len(tm.t_ticks) > 1:
+        print(f"  tempo changes: {len(tm.t_ticks) - 1} (times below follow the file's tempo map)")
+    if drums:
+        print(f"  {drums} drum notes on channel 10 ignored (passed through unchanged)")
+    if not notes:
+        print("  No pitched notes, nothing to do.\n")
+        return False
+
+    counts = Counter(n.pitch for n in notes)
+    if args.shift is not None:
+        shift, alts = args.shift, []
+    else:
+        shift, alts = choose_shift(counts, table)
+    playable = fit_count(counts, table, shift)
+
+    print(f"\n  Transpose: {fmt_shift(shift)}, {playable}/{len(notes)} notes playable "
+          f"({100.0 * playable / len(notes):.1f}%)")
+    if alts:
+        print("  Next best: " + ", ".join(f"{fmt_shift(s)} -> {c}" for s, c in alts))
+
+    # Source pitch -> output pitch, or None to drop.
+    center = (min(table) + max(table)) / 2
+    pitch_map: Dict[int, Optional[int]] = {}
+    folded: Dict[int, int] = {}
+    for p in range(128):
+        q = p + shift
+        if q in table:
+            pitch_map[p] = q
+            continue
+        pitch_map[p] = None
+        if args.fold:
+            options = [q + 12, q - 12] if q < center else [q - 12, q + 12]
+            for o in options:
+                if o in table:
+                    pitch_map[p] = o
+                    folded[p] = o
+                    break
+
+    # ---- unplayable / folded report
+    by_pitch: Dict[int, List[Note]] = defaultdict(list)
+    for n in notes:
+        if (n.pitch + shift) not in table:
+            by_pitch[n.pitch].append(n)
+
+    dropped = sum(len(v) for p, v in by_pitch.items() if p not in folded)
+    moved = sum(len(v) for p, v in by_pitch.items() if p in folded)
+
+    if not by_pitch:
+        print("\n  Every note is playable.")
+    else:
+        title = "Unplayable notes"
+        if args.fold:
+            title += f": {moved} moved an octave, {dropped} removed"
+        else:
+            title += f" ({dropped}), removed from the output"
+        print(f"\n  {title}:")
+        for p in sorted(by_pitch):
+            q = p + shift
+            group = by_pitch[p]
+            src = f", originally {describe(p)}" if shift else ""
+            print(f"\n    {describe(q)}{src}: {len(group)} note{'s' if len(group) != 1 else ''}")
+            for label, o in (("octave up  ", q + 12), ("octave down", q - 12)):
+                verdict = "fits" if o in table else "doesn't fit"
+                print(f"      {label} -> {describe(o)}: {verdict}")
+            if p in folded:
+                print(f"      moved to {describe(folded[p])} in the output (--fold)")
+            for n in sorted(group, key=lambda n: n.tick):
+                print(f"      {tm.position(n.tick)}, {duration(tm, n)}, track {n.track + 1} ch {n.channel + 1}")
+
+    # ---- quick repeats (on what the box will actually play)
+    eighth = tpq / 2
+    played: Dict[int, List[Note]] = defaultdict(list)
+    for n in notes:
+        q = pitch_map.get(n.pitch)
+        if q is not None:
+            played[q].append(n)
+
+    quick = []
+    for q, group in played.items():
+        group.sort(key=lambda n: n.tick)
+        for a, b in zip(group, group[1:]):
+            if b.tick - a.tick < eighth:
+                quick.append((q, a, b))
+
+    if not quick:
+        print("\n  No note repeats faster than an eighth note.")
+    else:
+        print(f"\n  Quick repeats ({len(quick)}): same note again within an eighth note "
+              f"({int(eighth)} ticks):")
+        quick.sort(key=lambda x: (x[0], x[1].tick))
+        last_q = None
+        for q, a, b in quick:
+            if q != last_q:
+                print(f"\n    {describe(q)}")
+                last_q = q
+            gap = b.tick - a.tick
+            if gap == 0:
+                detail = "doubled (struck twice at the same moment)"
+            else:
+                detail = (f"{tm.seconds(b.tick) - tm.seconds(a.tick):.3f}s "
+                          f"= {gap / tpq:.3g} beat start to start")
+            print(f"      {tm.position(a.tick)} -> {tm.position(b.tick)}, {detail}")
+
+    # ---- output
+    out_tracks = []
+    for events in tracks:
+        kept = []
+        for tick, status, payload in events:
+            if is_note_event(status):
+                q = pitch_map[payload[0]]
+                if q is None:
+                    continue
+                payload = bytes([q]) + payload[1:]
+            kept.append((tick, status, payload))
+        out_tracks.append(kept)
+
+    print()
+    for line in describe_box_plan(box_plan(out_tracks, tpq, cfg), out_tracks, tpq):
+        print(f"  {line}")
+
+    if args.dry_run:
+        print("\n  Dry run, no file written.\n")
+        return True
+
+    root, _ext = os.path.splitext(path)
+    out_path = root + ".transposed.mid"
+    write_midi(out_path, fmt, tpq, out_tracks)
+    print(f"\n  Wrote {out_path}\n")
+    return True
+
+
+def main() -> int:
+    here = os.path.dirname(os.path.abspath(__file__))
+    ap = argparse.ArgumentParser(
+        description="Transpose MIDI files to fit the music box's 30-note comb and report problem notes.")
+    ap.add_argument("files", nargs="+", help="MIDI files (.mid / .midi)")
+    ap.add_argument("--shift", type=int, help="use this transposition in semitones instead of the best one")
+    ap.add_argument("--fold", action="store_true",
+                    help="move unplayable notes an octave up/down when that lands on the comb, instead of dropping them")
+    ap.add_argument("--dry-run", action="store_true", help="print the report without writing a file")
+    ap.add_argument("--config", default=os.path.join(here, "..", "config.h"),
+                    help="config.h to read NOTE_MIDI from (default: the sketch's)")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    print(f"Note table: {len(cfg.notes)} notes from {cfg.source}, "
+          f"{describe(min(cfg.notes))} to {describe(max(cfg.notes))}\n")
+
+    ok = True
+    for path in args.files:
+        if path.endswith(".transposed.mid"):
+            print(f"== {path} ==\n  Skipped, already a transposed output.\n")
+            continue
+        ok = process(path, args, cfg) and ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

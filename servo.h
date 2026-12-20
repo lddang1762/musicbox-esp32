@@ -147,6 +147,69 @@ void requestServoSpeed(int speed) {
 }
 
 
+// ---- Drive speed model (see "Per-song drive speed and tempo" in config.h) ----
+// Speed is linear in (|offset| - DRIVE_DEADBAND), anchored at
+// DRIVE_DEG_PER_SEC measured at SERVO_OFFSET. Offsets here are magnitudes.
+
+static float driveDegPerSec(int mag) {
+  return DRIVE_DEG_PER_SEC * (float)(mag - DRIVE_DEADBAND) /
+         (float)(abs(SERVO_OFFSET) - DRIVE_DEADBAND);
+}
+
+// Time for one priming half turn at this offset.
+static uint32_t driveHalfTurnMs(int mag) {
+  return (uint32_t)ceilf(DRIVE_PRIME_DEG * 1000.0f / driveDegPerSec(mag));
+}
+
+// Smallest offset that finishes a half turn within ms (rounded up, so it is
+// never slower than needed).
+static int driveMagForMs(float ms) {
+  float needDegPerSec = DRIVE_PRIME_DEG * 1000.0f / ms;
+  return (int)ceilf(DRIVE_DEADBAND +
+                    (abs(SERVO_OFFSET) - DRIVE_DEADBAND) * needDegPerSec / DRIVE_DEG_PER_SEC);
+}
+
+struct DrivePlan {
+  int      speed;     // PCA9685 pulse count, same convention as SERVO_SPEED
+  int      offset;    // signed, same convention as SERVO_OFFSET
+  uint32_t slowNum;   // song time is multiplied by slowNum / slowDen (>= 1)
+  uint32_t slowDen;
+};
+
+// Plans a song whose closest same-note repeat is gapMs apart (0 = none).
+static DrivePlan planDrive(uint32_t gapMs) {
+#if DRIVE_AUTO_SPEED
+  const int slowest = abs(DRIVE_OFFSET_SLOWEST);
+  const int fastest = abs(DRIVE_OFFSET_FASTEST);
+#else
+  const int slowest = abs(SERVO_OFFSET);
+  const int fastest = abs(SERVO_OFFSET);
+#endif
+
+  DrivePlan plan = {0, 0, 1, 1};
+  int mag = slowest;
+
+  if (gapMs > 0) {
+    uint32_t needMs = driveHalfTurnMs(fastest) + DRIVE_HEADROOM_MS;
+    if (gapMs < needMs) {
+      // Too fast even at full drive speed: stretch the song so the closest
+      // repeat becomes exactly needMs.
+      mag          = fastest;
+      plan.slowNum = needMs;
+      plan.slowDen = gapMs;
+    } else {
+      mag = driveMagForMs((float)(gapMs - DRIVE_HEADROOM_MS));
+      if (mag < slowest) mag = slowest;
+      if (mag > fastest) mag = fastest;
+    }
+  }
+
+  plan.offset = (SERVO_OFFSET < 0 ? -1 : 1) * mag;
+  plan.speed  = SERVO_STOP - plan.offset;
+  return plan;
+}
+
+
 // ============================================================
 // SETUP
 // ============================================================

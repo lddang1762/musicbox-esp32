@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""band-to-midi: pull the MIDI notes out of a GarageBand project (.band).
+
+  tools/band-to-midi song.band                 # writes song.mid next to it
+  tools/band-to-midi song.band -o Out.mid
+
+GarageBand can't export MIDI. Its project format (shared with Logic) is
+undocumented, so this reads only the parts that were reverse-engineered:
+
+  - software-instrument regions and their notes (pitch, velocity, start, length)
+  - the tempo map and the time signature
+  - one MIDI track per GarageBand track name
+
+Controllers, pitch bend, sustain pedal, automation, region loops, and
+region trims are NOT read. Treat the output as notes-only, which is all the
+music box uses anyway. The script prints what it found so you can check it
+against the project.
+
+Standard library only (Python 3.8+).
+"""
+
+import argparse
+import os
+import plistlib
+import re
+import struct
+import sys
+from collections import defaultdict
+from typing import Dict, List, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from midilib import TimeMap, fmt_secs, write_midi  # noqa: E402
+
+CHUNK_MAGIC = b"#G\xc0\xab"
+PPQ = 960                    # Logic's internal resolution
+SONG_START = 38400           # position of bar 1 beat 1 (40 quarters in)
+REGION_ORIGIN = SONG_START - 4 * PPQ   # region positions are offset by this
+
+REC = 16  # every event record is 16 bytes
+
+
+class BandError(Exception):
+    pass
+
+
+def chunks(data: bytes, tag: bytes) -> Dict[int, bytes]:
+    """Chunk body by id for every chunk with this (byte-reversed) tag."""
+    out = {}
+    for m in re.finditer(re.escape(tag), data):
+        o = m.start()
+        if o + 36 > len(data):
+            continue
+        cid = struct.unpack("<H", data[o + 10:o + 12])[0]
+        kind = data[o + 6]
+        length = struct.unpack("<I", data[o + 28:o + 32])[0]
+        if o + 36 + length > len(data):
+            continue
+        out[(kind, cid)] = data[o + 36:o + 36 + length]
+    return out
+
+
+def records(body: bytes) -> List[bytes]:
+    recs = []
+    for i in range(0, len(body) - REC + 1, REC):
+        r = body[i:i + REC]
+        recs.append(r)
+        if r[0] == 0xF1:
+            break
+    return recs
+
+
+def u32(b: bytes, at: int) -> int:
+    return struct.unpack("<I", b[at:at + 4])[0]
+
+
+def sequence_name(body: bytes) -> str:
+    m = re.search(rb"[ -~]{2,}", body)
+    return m.group().decode("ascii", "replace").strip() if m else "Track"
+
+
+def read_band(path: str):
+    data_path = os.path.join(path, "Alternatives", "000", "ProjectData")
+    if not os.path.isfile(data_path):
+        data_path = os.path.join(path, "projectData")
+    if not os.path.isfile(data_path):
+        raise BandError(f"no ProjectData inside {path} (is it a GarageBand project?)")
+    with open(data_path, "rb") as f:
+        data = f.read()
+    if not data.startswith(CHUNK_MAGIC):
+        raise BandError("ProjectData has an unknown header; this GarageBand version isn't supported")
+
+    meta = {}
+    meta_path = os.path.join(os.path.dirname(data_path), "MetaData.plist")
+    if os.path.isfile(meta_path):
+        with open(meta_path, "rb") as f:
+            meta = plistlib.load(f)
+
+    seqs = chunks(data, b"qSvE")    # "EvSq": event sequences
+    names = chunks(data, b"qeSM")   # "MSeq": sequence headers (hold the name)
+
+    # Notes per sequence: 0x90 record + continuation record holding the length.
+    notes_by_seq: Dict[Tuple[int, int], List[Tuple[int, int, int, int]]] = {}
+    for key, body in seqs.items():
+        recs = records(body)
+        notes = []
+        for i, r in enumerate(recs):
+            if (r[0] & 0xF0) == 0x90 and i + 1 < len(recs):
+                pitch, vel = r[12], r[11]
+                if pitch < 128 and 0 < vel < 128:
+                    notes.append((u32(r, 4), pitch, vel, u32(recs[i + 1], 12)))
+        if notes:
+            notes_by_seq[key] = notes
+
+    # Regions: in folder sequences, a 0x20 record (position) followed two
+    # records later by the referenced sequence's id.
+    regions = []  # (seq key, region position)
+    for key, body in seqs.items():
+        recs = records(body)
+        for i, r in enumerate(recs):
+            if r[0] == 0x20 and i + 2 < len(recs):
+                ref = (key[0], struct.unpack("<H", recs[i + 2][0:2])[0])
+                if ref in notes_by_seq:
+                    regions.append((ref, u32(r, 4)))
+
+    # Tempo: 0x60 records, BPM x 10000 in the following record.
+    tempos = []
+    for body in seqs.values():
+        recs = records(body)
+        for i, r in enumerate(recs):
+            if r[0] == 0x60 and i + 1 < len(recs) and recs[i + 1][7] & 0x80:
+                bpm = u32(recs[i + 1], 0) / 10000.0
+                if 5 <= bpm <= 999:
+                    tempos.append((u32(r, 4), bpm))
+
+    return data_path, meta, names, notes_by_seq, regions, tempos
+
+
+def convert(path: str, out_path: str) -> bool:
+    print(f"== {path} ==")
+    try:
+        data_path, meta, names, notes_by_seq, regions, tempos = read_band(path)
+    except (OSError, BandError) as e:
+        print(f"  ERROR: {e}\n")
+        return False
+
+    if not regions:
+        print("  ERROR: no software-instrument regions with notes found.\n")
+        return False
+
+    # Group regions into tracks by their sequence name.
+    by_track: Dict[str, List[Tuple[int, int, int, int]]] = defaultdict(list)
+    for seq_key, region_pos in sorted(regions, key=lambda r: r[1]):
+        name = sequence_name(names.get(seq_key, b""))
+        notes = notes_by_seq[seq_key]
+        start_beat = (region_pos - REGION_ORIGIN) / PPQ
+        print(f"  Region on '{name}': starts beat {start_beat:g} (bar {start_beat / 4 + 1:g}), "
+              f"{len(notes)} notes")
+        for pos, pitch, vel, length in notes:
+            tick = region_pos - REGION_ORIGIN + pos - SONG_START
+            by_track[name].append((tick, pitch, vel, max(1, length)))
+
+    # Anything before bar 1 would be negative; shift the whole song if needed.
+    earliest = min(n[0] for notes in by_track.values() for n in notes)
+    shift = -earliest if earliest < 0 else 0
+    if shift:
+        print(f"  Notes start before bar 1; shifted everything later by {shift / PPQ:g} beats.")
+
+    # Conductor track: tempo + time signature.
+    conductor = [(0, 0xFF, bytes([0x03]) + os.path.basename(os.path.splitext(path)[0]).encode())]
+    if not tempos:
+        bpm = float(meta.get("BeatsPerMinute", 120))
+        tempos = [(SONG_START, bpm)]
+        print(f"  Tempo map not found; using {bpm:g} BPM from MetaData.plist")
+    for pos, bpm in sorted(set(tempos)):
+        tick = max(0, pos - SONG_START + shift)
+        us = round(60e6 / bpm)
+        conductor.append((tick, 0xFF, bytes([0x51]) + us.to_bytes(3, "big")))
+    num = int(meta.get("SongSignatureNumerator", 4))
+    den = int(meta.get("SongSignatureDenominator", 4))
+    conductor.append((0, 0xFF, bytes([0x58, num, max(den, 1).bit_length() - 1, 24, 8])))
+    conductor.sort(key=lambda e: e[0])
+
+    tracks = [conductor]
+    channel = 0
+    for name, notes in by_track.items():
+        evs = [(0, 0xFF, bytes([0x03]) + name.encode("utf-8"))]
+        for tick, pitch, vel, length in notes:
+            t = tick + shift
+            evs.append((t, 0x90 | channel, bytes([pitch, vel])))
+            evs.append((t + length, 0x80 | channel, bytes([pitch, 0])))
+        # Time order; at the same tick, note-offs before note-ons.
+        evs.sort(key=lambda e: (e[0], 0 if e[1] == 0xFF else (1 if e[1] & 0xF0 == 0x80 else 2)))
+        tracks.append(evs)
+        channel = channel + 1 if channel + 1 != 9 else 10
+
+    write_midi(out_path, 1, PPQ, tracks)
+
+    tm = TimeMap(tracks, PPQ)
+    total = sum(len(v) for v in by_track.values())
+    end = max(t for tr in tracks for (t, s, _p) in tr)
+    print(f"  Tracks: " + ", ".join(f"{n} ({len(v)} notes)" for n, v in by_track.items()))
+    print(f"  Tempo {tm.bpm():.2f} BPM, {num}/{den}, {total} notes, {fmt_secs(tm.seconds(end))} long")
+    print(f"  Wrote {out_path}\n")
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Extract the MIDI notes from a GarageBand .band project.")
+    ap.add_argument("band", help="GarageBand project (.band)")
+    ap.add_argument("-o", "--output", help="output .mid path (default: next to the project)")
+    args = ap.parse_args()
+
+    band = args.band.rstrip("/")
+    out = args.output or os.path.splitext(band)[0] + ".mid"
+    return 0 if convert(band, out) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
